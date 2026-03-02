@@ -1,0 +1,310 @@
+package ps2mc
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+// MemCard represents an open PS2 memory card image.
+type MemCard struct {
+	f         *os.File
+	SB        *Superblock
+	fat       []uint32 // cached flat FAT table (indexed by allocatable cluster)
+	spareSize int64    // 16 if the image includes spare bytes per page, 0 otherwise
+	SpareSize int64    // exported copy for callers
+}
+
+// Open opens a PS2 memory card image file and parses its superblock.
+func Open(path string) (*MemCard, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+
+	mc := &MemCard{f: f}
+
+	// Read page 0 (superblock)
+	page0 := make([]byte, 512)
+	if _, err := f.ReadAt(page0, 0); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("read superblock: %w", err)
+	}
+
+	mc.SB, err = ParseSuperblock(page0)
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("parse superblock: %w", err)
+	}
+
+	// Auto-detect whether the image includes 16-byte spare areas per page.
+	// Standard .ps2 = 16384 pages × 528 bytes = 8,650,752 bytes (with spare)
+	// Stripped .ps2  = 16384 pages × 512 bytes = 8,388,608 bytes (no spare)
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat: %w", err)
+	}
+	totalPages := int64(mc.SB.ClustersPerCard) * int64(mc.SB.PagesPerCluster)
+	expectedWithSpare := totalPages * (int64(mc.SB.PageLen) + 16)
+	if fi.Size() == expectedWithSpare {
+		mc.spareSize = 16
+	}
+	// else spareSize stays 0 (no spare area)
+	mc.SpareSize = mc.spareSize
+
+	// Validate magic
+	magic := strings.TrimRight(string(mc.SB.Magic[:]), "\x00")
+	if magic != SuperblockMagic {
+		f.Close()
+		return nil, fmt.Errorf("invalid magic: %q (expected %q)", magic, SuperblockMagic)
+	}
+
+	if mc.SB.CardType != CardTypePS2 {
+		f.Close()
+		return nil, fmt.Errorf("unsupported card type: %d (expected %d)", mc.SB.CardType, CardTypePS2)
+	}
+
+	// Build FAT cache
+	if err := mc.buildFAT(); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("build FAT: %w", err)
+	}
+
+	return mc, nil
+}
+
+// Close closes the underlying file.
+func (mc *MemCard) Close() error {
+	return mc.f.Close()
+}
+
+// pageStride returns the raw byte stride per page in the image file.
+// Standard .ps2 images include 16 spare bytes after each 512-byte page (528 total).
+// Some tools strip the spare area, leaving plain 512-byte pages.
+func (mc *MemCard) pageStride() int64 {
+	return mc.spareSize + int64(mc.SB.PageLen)
+}
+
+// readPage reads the data portion of a single page (skipping spare bytes).
+func (mc *MemCard) readPage(pageNum uint32) ([]byte, error) {
+	offset := int64(pageNum) * mc.pageStride()
+	buf := make([]byte, mc.SB.PageLen)
+	if _, err := mc.f.ReadAt(buf, offset); err != nil {
+		return nil, fmt.Errorf("readPage(%d) at offset 0x%X: %w", pageNum, offset, err)
+	}
+	return buf, nil
+}
+
+// readCluster reads the raw bytes of absolute cluster number c.
+// It reads pages_per_cluster pages and concatenates only the data portions.
+func (mc *MemCard) readCluster(absCluster uint32) ([]byte, error) {
+	firstPage := absCluster * uint32(mc.SB.PagesPerCluster)
+	buf := make([]byte, 0, mc.SB.ClusterSize())
+	for p := uint32(0); p < uint32(mc.SB.PagesPerCluster); p++ {
+		pageData, err := mc.readPage(firstPage + p)
+		if err != nil {
+			return nil, fmt.Errorf("readCluster(%d): %w", absCluster, err)
+		}
+		buf = append(buf, pageData...)
+	}
+	return buf, nil
+}
+
+// readAllocCluster reads the raw bytes of an allocatable cluster (relative to alloc_offset).
+func (mc *MemCard) readAllocCluster(allocCluster uint32) ([]byte, error) {
+	return mc.readCluster(allocCluster + mc.SB.AllocOffset)
+}
+
+// buildFAT reads all FAT entries into mc.fat using the double-indirect IFC structure.
+// It caches IFC and FAT clusters to avoid redundant reads.
+func (mc *MemCard) buildFAT() error {
+	allocCount := mc.SB.AllocEnd - mc.SB.AllocOffset
+	mc.fat = make([]uint32, allocCount)
+
+	epc := mc.SB.ClusterSize() / 4 // entries (uint32s) per cluster
+
+	// Cache: IFC cluster data keyed by its absolute cluster number.
+	ifcCache := make(map[uint32][]byte)
+	// Cache: FAT cluster data keyed by its absolute cluster number.
+	fatCache := make(map[uint32][]byte)
+
+	getIFC := func(absCluster uint32) ([]byte, error) {
+		if d, ok := ifcCache[absCluster]; ok {
+			return d, nil
+		}
+		d, err := mc.readCluster(absCluster)
+		if err != nil {
+			return nil, err
+		}
+		ifcCache[absCluster] = d
+		return d, nil
+	}
+
+	getFAT := func(absCluster uint32) ([]byte, error) {
+		if d, ok := fatCache[absCluster]; ok {
+			return d, nil
+		}
+		d, err := mc.readCluster(absCluster)
+		if err != nil {
+			return nil, err
+		}
+		fatCache[absCluster] = d
+		return d, nil
+	}
+
+	for idx := uint32(0); idx < allocCount; idx++ {
+		fatOffset := idx % epc
+		indirectIdx := idx / epc
+		indirectOffset := indirectIdx % epc
+		dblIndirectIdx := indirectIdx / epc
+
+		if dblIndirectIdx >= 32 {
+			return fmt.Errorf("FAT index %d exceeds IFC list capacity", idx)
+		}
+
+		ifcClusterNum := mc.SB.IFCList[dblIndirectIdx]
+		if ifcClusterNum == 0xFFFFFFFF || ifcClusterNum == 0 {
+			break // no more IFC clusters
+		}
+
+		ifcData, err := getIFC(ifcClusterNum)
+		if err != nil {
+			return fmt.Errorf("read IFC cluster %d: %w", ifcClusterNum, err)
+		}
+
+		fatClusterNum := readUint32LE(ifcData, indirectOffset*4)
+		if fatClusterNum == 0xFFFFFFFF || fatClusterNum == 0 {
+			break // no FAT cluster here
+		}
+
+		fatData, err := getFAT(fatClusterNum)
+		if err != nil {
+			return fmt.Errorf("read FAT cluster %d: %w", fatClusterNum, err)
+		}
+
+		mc.fat[idx] = readUint32LE(fatData, fatOffset*4)
+	}
+	return nil
+}
+
+// FATNext returns the next allocatable cluster in a chain.
+// Returns (next, true) if there is a next cluster, or (0, false) if this is the last.
+// Returns an error if the FAT entry is invalid.
+func (mc *MemCard) FATNext(allocCluster uint32) (uint32, bool, error) {
+	if allocCluster >= uint32(len(mc.fat)) {
+		return 0, false, fmt.Errorf("cluster %d out of FAT range (%d)", allocCluster, len(mc.fat))
+	}
+	entry := mc.fat[allocCluster]
+	if entry == FATEOF {
+		return 0, false, nil // end of chain
+	}
+	if entry&FATAllocBit == 0 {
+		return 0, false, fmt.Errorf("cluster %d FAT entry 0x%08X indicates free (not allocated)", allocCluster, entry)
+	}
+	next := entry & FATEOFMask
+	return next, true, nil
+}
+
+// ReadClusterChain follows the FAT chain starting at startCluster and returns all data.
+// maxBytes caps the read to avoid runaway chains.
+func (mc *MemCard) ReadClusterChain(startCluster uint32, maxBytes uint32) ([]byte, error) {
+	var result []byte
+	cur := startCluster
+
+	for {
+		data, err := mc.readAllocCluster(cur)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, data...)
+		if maxBytes > 0 && uint32(len(result)) >= maxBytes {
+			result = result[:maxBytes]
+			return result, nil
+		}
+
+		next, hasNext, err := mc.FATNext(cur)
+		if err != nil {
+			return nil, err
+		}
+		if !hasNext {
+			break
+		}
+		cur = next
+	}
+	return result, nil
+}
+
+// ReadDirEntries reads all directory entries from a directory at the given allocatable cluster.
+// count is the number of entries (from the directory's DirEntry.Length).
+func (mc *MemCard) ReadDirEntries(startCluster uint32, count uint32) ([]*DirEntry, error) {
+	// Each cluster holds (clusterSize / 512) dir entries
+	entriesPerCluster := mc.SB.ClusterSize() / 512
+	totalBytes := count * 512
+
+	raw, err := mc.ReadClusterChain(startCluster, totalBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]*DirEntry, 0, count)
+	for i := uint32(0); i < count && int((i+1)*512) <= len(raw); i++ {
+		de, err := ParseDirEntry(raw[i*512:])
+		if err != nil {
+			return nil, fmt.Errorf("parse dir entry %d: %w", i, err)
+		}
+		_ = entriesPerCluster
+		entries = append(entries, de)
+	}
+	return entries, nil
+}
+
+// ReadFile reads the full contents of a file described by the given DirEntry.
+func (mc *MemCard) ReadFile(de *DirEntry) ([]byte, error) {
+	if !de.IsFile() {
+		return nil, fmt.Errorf("%q is not a file", de.NameStr())
+	}
+	if de.Cluster == 0xFFFFFFFF {
+		return []byte{}, nil // empty file
+	}
+	return mc.ReadClusterChain(de.Cluster, de.Length)
+}
+
+// ListRootDir returns all valid (existing) entries in the root directory.
+// The root dir's "." entry is the first entry (index 0).
+func (mc *MemCard) ListRootDir() ([]*DirEntry, error) {
+	// Root dir is at allocatable cluster RootDirCluster (always 0)
+	rootStart := mc.SB.RootDirCluster
+
+	// Read first 2 entries to find the "." entry with the actual count
+	// The "." entry is index 0 and its Length field holds the total entry count.
+	raw, err := mc.ReadClusterChain(rootStart, 512)
+	if err != nil {
+		return nil, fmt.Errorf("read root dir dot entry: %w", err)
+	}
+
+	dotEntry, err := ParseDirEntry(raw[:512])
+	if err != nil {
+		return nil, err
+	}
+
+	totalEntries := dotEntry.Length
+	if totalEntries < 2 {
+		totalEntries = 2
+	}
+
+	return mc.ReadDirEntries(rootStart, totalEntries)
+}
+
+// ListSubDir returns all entries in a subdirectory.
+func (mc *MemCard) ListSubDir(de *DirEntry) ([]*DirEntry, error) {
+	if !de.IsDirectory() {
+		return nil, fmt.Errorf("%q is not a directory", de.NameStr())
+	}
+	return mc.ReadDirEntries(de.Cluster, de.Length)
+}
+
+func readUint32LE(b []byte, offset uint32) uint32 {
+	o := int(offset)
+	return uint32(b[o]) | uint32(b[o+1])<<8 | uint32(b[o+2])<<16 | uint32(b[o+3])<<24
+}
