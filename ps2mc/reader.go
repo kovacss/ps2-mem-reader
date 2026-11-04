@@ -1,18 +1,23 @@
 package ps2mc
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
 
 // MemCard represents an open PS2 memory card image.
 type MemCard struct {
-	f         *os.File
+	f         io.ReaderAt
+	closer    io.Closer
 	SB        *Superblock
 	fat       []uint32 // cached flat FAT table (indexed by allocatable cluster)
 	spareSize int64    // 16 if the image includes spare bytes per page, 0 otherwise
 	SpareSize int64    // exported copy for callers
+
+	tracer *Tracer // non-nil while a read trace is being recorded
 }
 
 // Open opens a PS2 memory card image file and parses its superblock.
@@ -22,61 +27,81 @@ func Open(path string) (*MemCard, error) {
 		return nil, fmt.Errorf("open: %w", err)
 	}
 
-	mc := &MemCard{f: f}
-
-	// Read page 0 (superblock)
-	page0 := make([]byte, 512)
-	if _, err := f.ReadAt(page0, 0); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("read superblock: %w", err)
-	}
-
-	mc.SB, err = ParseSuperblock(page0)
-	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("parse superblock: %w", err)
-	}
-
-	// Auto-detect whether the image includes 16-byte spare areas per page.
-	// Standard .ps2 = 16384 pages × 528 bytes = 8,650,752 bytes (with spare)
-	// Stripped .ps2  = 16384 pages × 512 bytes = 8,388,608 bytes (no spare)
 	fi, err := f.Stat()
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("stat: %w", err)
 	}
-	totalPages := int64(mc.SB.ClustersPerCard) * int64(mc.SB.PagesPerCluster)
-	expectedWithSpare := totalPages * (int64(mc.SB.PageLen) + 16)
-	if fi.Size() == expectedWithSpare {
-		mc.spareSize = 16
-	}
-	// else spareSize stays 0 (no spare area)
-	mc.SpareSize = mc.spareSize
-
-	// Validate magic
-	magic := strings.TrimRight(string(mc.SB.Magic[:]), "\x00")
-	if magic != SuperblockMagic {
+	mc, err := OpenReader(f, fi.Size())
+	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("invalid magic: %q (expected %q)", magic, SuperblockMagic)
+		return nil, err
 	}
-
-	if mc.SB.CardType != CardTypePS2 {
-		f.Close()
-		return nil, fmt.Errorf("unsupported card type: %d (expected %d)", mc.SB.CardType, CardTypePS2)
-	}
-
-	// Build FAT cache
-	if err := mc.buildFAT(); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("build FAT: %w", err)
-	}
-
+	mc.closer = f
 	return mc, nil
 }
 
-// Close closes the underlying file.
+// OpenBytes opens a memory card image held entirely in memory (used by the WASM build).
+func OpenBytes(data []byte) (*MemCard, error) {
+	return OpenReader(bytes.NewReader(data), int64(len(data)))
+}
+
+// OpenReader opens a memory card image from any io.ReaderAt of the given size.
+func OpenReader(r io.ReaderAt, size int64) (*MemCard, error) {
+	return OpenReaderTraced(r, size, nil)
+}
+
+// OpenReaderTraced is OpenReader, recording every page read and FAT lookup
+// done while opening (superblock, IFC and FAT clusters) into t (may be nil).
+func OpenReaderTraced(r io.ReaderAt, size int64, t *Tracer) (*MemCard, error) {
+	mc := &MemCard{f: r, tracer: t}
+	defer func() { mc.tracer = nil }()
+
+	// Read page 0 (superblock)
+	page0 := make([]byte, 512)
+	if _, err := r.ReadAt(page0, 0); err != nil {
+		return nil, fmt.Errorf("read superblock: %w", err)
+	}
+	mc.tracer.record(TraceEvent{Op: OpRead, Kind: KindSuperblock, Page: 0, Cluster: 0, Alloc: -1, Offset: 0, Length: 512})
+
+	var err error
+	mc.SB, err = ParseSuperblock(page0)
+	if err != nil {
+		return nil, fmt.Errorf("parse superblock: %w", err)
+	}
+
+	magic := strings.TrimRight(string(mc.SB.Magic[:]), "\x00")
+	if magic != SuperblockMagic {
+		return nil, fmt.Errorf("invalid magic: %q (expected %q)", magic, SuperblockMagic)
+	}
+	if mc.SB.CardType != CardTypePS2 {
+		return nil, fmt.Errorf("unsupported card type: %d (expected %d)", mc.SB.CardType, CardTypePS2)
+	}
+	if mc.SB.PageLen == 0 || mc.SB.PagesPerCluster == 0 {
+		return nil, fmt.Errorf("invalid geometry: page_len=%d pages_per_cluster=%d", mc.SB.PageLen, mc.SB.PagesPerCluster)
+	}
+
+	// Auto-detect whether the image includes 16-byte spare areas per page.
+	// Standard .ps2 = 16384 pages × 528 bytes = 8,650,752 bytes (with spare)
+	// Stripped .ps2  = 16384 pages × 512 bytes = 8,388,608 bytes (no spare)
+	totalPages := int64(mc.SB.ClustersPerCard) * int64(mc.SB.PagesPerCluster)
+	if size == totalPages*(int64(mc.SB.PageLen)+16) {
+		mc.spareSize = 16
+	}
+	mc.SpareSize = mc.spareSize
+
+	if err := mc.buildFAT(); err != nil {
+		return nil, fmt.Errorf("build FAT: %w", err)
+	}
+	return mc, nil
+}
+
+// Close closes the underlying file (no-op for in-memory images).
 func (mc *MemCard) Close() error {
-	return mc.f.Close()
+	if mc.closer != nil {
+		return mc.closer.Close()
+	}
+	return nil
 }
 
 // pageStride returns the raw byte stride per page in the image file.
@@ -92,6 +117,15 @@ func (mc *MemCard) readPage(pageNum uint32) ([]byte, error) {
 	buf := make([]byte, mc.SB.PageLen)
 	if _, err := mc.f.ReadAt(buf, offset); err != nil {
 		return nil, fmt.Errorf("readPage(%d) at offset 0x%X: %w", pageNum, offset, err)
+	}
+	if mc.tracer != nil {
+		abs := pageNum / uint32(mc.SB.PagesPerCluster)
+		alloc := int64(-1)
+		if abs >= mc.SB.AllocOffset {
+			alloc = int64(abs - mc.SB.AllocOffset)
+		}
+		mc.tracer.record(TraceEvent{Op: OpRead, Kind: mc.tracer.kind, Path: mc.tracer.path,
+			Page: pageNum, Cluster: abs, Alloc: alloc, Offset: offset, Length: int64(mc.SB.PageLen)})
 	}
 	return buf, nil
 }
@@ -119,7 +153,12 @@ func (mc *MemCard) readAllocCluster(allocCluster uint32) ([]byte, error) {
 // buildFAT reads all FAT entries into mc.fat using the double-indirect IFC structure.
 // It caches IFC and FAT clusters to avoid redundant reads.
 func (mc *MemCard) buildFAT() error {
-	allocCount := mc.SB.AllocEnd - mc.SB.AllocOffset
+	// AllocEnd is the number of allocatable clusters (relative to AllocOffset):
+	// on an 8 MB card 41 + 8135 = 8176 = first cluster of backup block 1022.
+	allocCount := mc.SB.AllocEnd
+	if max := mc.SB.ClustersPerCard - mc.SB.AllocOffset; allocCount > max {
+		allocCount = max
+	}
 	mc.fat = make([]uint32, allocCount)
 
 	epc := mc.SB.ClusterSize() / 4 // entries (uint32s) per cluster
@@ -133,6 +172,7 @@ func (mc *MemCard) buildFAT() error {
 		if d, ok := ifcCache[absCluster]; ok {
 			return d, nil
 		}
+		defer mc.tracer.with(KindIFC, "")()
 		d, err := mc.readCluster(absCluster)
 		if err != nil {
 			return nil, err
@@ -145,6 +185,7 @@ func (mc *MemCard) buildFAT() error {
 		if d, ok := fatCache[absCluster]; ok {
 			return d, nil
 		}
+		defer mc.tracer.with(KindFAT, "")()
 		d, err := mc.readCluster(absCluster)
 		if err != nil {
 			return nil, err
@@ -196,6 +237,10 @@ func (mc *MemCard) FATNext(allocCluster uint32) (uint32, bool, error) {
 		return 0, false, fmt.Errorf("cluster %d out of FAT range (%d)", allocCluster, len(mc.fat))
 	}
 	entry := mc.fat[allocCluster]
+	if mc.tracer != nil {
+		mc.tracer.record(TraceEvent{Op: OpFATLookup, Kind: mc.tracer.kind, Path: mc.tracer.path,
+			Cluster: allocCluster + mc.SB.AllocOffset, Alloc: int64(allocCluster), Value: entry})
+	}
 	if entry == FATEOF {
 		return 0, false, nil // end of chain
 	}
@@ -212,7 +257,10 @@ func (mc *MemCard) ReadClusterChain(startCluster uint32, maxBytes uint32) ([]byt
 	var result []byte
 	cur := startCluster
 
-	for {
+	for steps := 0; ; steps++ {
+		if steps > len(mc.fat) {
+			return nil, fmt.Errorf("cluster chain from %d loops or is too long", startCluster)
+		}
 		data, err := mc.readAllocCluster(cur)
 		if err != nil {
 			return nil, err
@@ -242,6 +290,7 @@ func (mc *MemCard) ReadDirEntries(startCluster uint32, count uint32) ([]*DirEntr
 	entriesPerCluster := mc.SB.ClusterSize() / 512
 	totalBytes := count * 512
 
+	defer mc.tracer.with(KindDir, "")()
 	raw, err := mc.ReadClusterChain(startCluster, totalBytes)
 	if err != nil {
 		return nil, err
@@ -267,6 +316,7 @@ func (mc *MemCard) ReadFile(de *DirEntry) ([]byte, error) {
 	if de.Cluster == 0xFFFFFFFF {
 		return []byte{}, nil // empty file
 	}
+	defer mc.tracer.with(KindFile, de.NameStr())()
 	return mc.ReadClusterChain(de.Cluster, de.Length)
 }
 
@@ -278,7 +328,9 @@ func (mc *MemCard) ListRootDir() ([]*DirEntry, error) {
 
 	// Read first 2 entries to find the "." entry with the actual count
 	// The "." entry is index 0 and its Length field holds the total entry count.
+	restore := mc.tracer.with(KindDir, "")
 	raw, err := mc.ReadClusterChain(rootStart, 512)
+	restore()
 	if err != nil {
 		return nil, fmt.Errorf("read root dir dot entry: %w", err)
 	}

@@ -1,0 +1,58 @@
+:root { color-scheme: dark; --bg:#14161b; --fg:#e4e6eb; --muted:#8b93a1; --acc:#4f8cff; --line:#2a2e37; }
+[hidden] { display:none !important; }
+* { box-sizing: border-box; }
+body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+header { padding:20px 24px 8px; }
+h1 { margin:0; font-size:22px; }
+.sub { margin:4px 0 0; color:var(--muted); }
+main { padding:16px 24px 40px; max-width:1100px; }
+.drop { display:block; border:2px dashed var(--line); border-radius:10px; padding:32px; text-align:center; cursor:pointer; color:var(--muted); }
+.drop.over, .drop:hover { border-color:var(--acc); color:var(--fg); }
+.error { margin-top:12px; padding:10px 14px; border-radius:6px; background:#3a1d22; color:#ffb4b4; white-space:pre-wrap; }
+.toolbar { display:flex; gap:12px; align-items:center; margin:20px 0 10px; flex-wrap:wrap; }
+.toolbar strong { margin-right:auto; }
+button { background:#23272f; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; font:inherit; }
+button:hover { border-color:var(--acc); }
+table { width:100%; border-collapse:collapse; }
+th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+th { color:var(--muted); font-weight:500; }
+td.name { width:100%; white-space:normal; }
+td.mono, pre { font-family:ui-monospace, Consolas, monospace; }
+tr.dir td.name { font-weight:600; cursor:pointer; }
+tr.child td.name { padding-left:28px; }
+tr.hidden-entry { opacity:.55; }
+td .actions button { padding:2px 8px; margin-left:4px; }
+pre { background:#0d0f13; border:1px solid var(--line); border-radius:6px; padding:12px; overflow:auto; font-size:12px; }
+#dumpBody { max-height:60vh; }
+td.thumb { padding:2px 6px; width:52px; }
+td.thumb canvas { display:block; width:48px; height:48px; cursor:pointer; border-radius:6px; background:#0d0f13; }
+.viewer-body { display:flex; gap:20px; flex-wrap:wrap; align-items:flex-start; }
+#iconCanvas { border-radius:10px; border:1px solid var(--line); cursor:grab; background:#0d0f13; }
+#texCanvas { image-rendering:pixelated; width:192px; height:192px; border:1px solid var(--line); background:#0d0f13; }
+.viewer-side { display:flex; flex-direction:column; gap:8px; }
+.save-title { font-size:16px; font-weight:600; white-space:pre-line; }
+.muted { color:var(--muted); font-size:12px; }
+/* memory map */
+.legend { display:flex; flex-wrap:wrap; gap:6px 16px; margin:6px 0; font-size:12px; }
+.lg { display:inline-flex; align-items:center; gap:6px; }
+.lg i, i.sw { display:inline-block; width:12px; height:12px; border-radius:3px; flex:none; }
+i.sw { margin-right:6px; vertical-align:-1px; }
+.lg i.hatch { background-image:linear-gradient(135deg, transparent 45%, rgba(0,0,0,.5) 45%, rgba(0,0,0,.5) 55%, transparent 55%) !important; }
+.clickable { cursor:pointer; }
+.lg.clickable:hover span:first-of-type { text-decoration:underline; }
+.trace-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+.trace-bar select, select { background:#23272f; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 6px; font:inherit; max-width:100%; }
+#traceSel { flex:1 1 260px; min-width:0; }
+#scrub { width:100%; margin:8px 0 2px; accent-color:var(--acc); }
+#timeline { display:block; height:10px; max-width:100%; border-radius:3px; cursor:pointer; margin-bottom:8px; }
+.step-text { font-family:ui-monospace, Consolas, monospace; font-size:12px; min-height:3em; padding:6px 10px; background:#0d0f13; border:1px solid var(--line); border-radius:6px; margin-bottom:8px; }
+.map-wrap { position:relative; width:100%; overflow-x:auto; }
+#mapCanvas { display:block; cursor:crosshair; }
+.map-tip { position:absolute; pointer-events:none; background:#0d0f13ee; border:1px solid var(--line); border-radius:6px; padding:6px 9px; font:12px/1.5 ui-monospace, Consolas, monospace; white-space:nowrap; z-index:2; }
+.inspector { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; margin-top:12px; }
+.insp-hex { max-height:320px; }
+.insp-hex .spare { color:#e5a46b; }
+table.owners td { font-size:12px; }
+table.owners tr.sel td { background:#1d2430; }
+table.owners tr.clickable:hover td { background:#1a1e26; }
+details summary { cursor:pointer; margin:14px 0 6px; font-weight:600; }

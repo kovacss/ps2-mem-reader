@@ -45,6 +45,53 @@ By default, the tool reads from `C:\Users\sebas\Documents\ExternalHD\Mcd001.ps2`
 ./ps2-mem-reader -f /path/to/card.ps2 list
 ```
 
+
+## Browser (WebAssembly) version
+
+The same `ps2mc` parsing code compiles to WASM and runs fully client-side: the
+card image is read with the File API into memory, parsed inside WASM, and files
+or ZIP archives are produced locally. There are no uploads or API calls.
+
+```bash
+./build-wasm.sh          # or: powershell -File build-wasm.ps1
+npx serve web            # any static server works (WASM can't load from file://)
+```
+
+Then open the page and drop a `.ps2` file onto it. You can browse saves (incl.
+hidden ones), view a hex dump of any file, download single files, or download a
+single save / the entire card as a ZIP.
+
+Each save's 3D icon (`.ico`/`.icn`, chosen via `icon.sys`) is decoded in WASM
+(`ps2mc/icon.go`: geometry, morph shapes, RLE/raw RGB555 texture) and rendered
+with WebGL: thumbnails in the list, plus a rotatable viewer (drag to rotate) with
+the Shift-JIS save title, `icon.sys` background colours and the raw texture.
+The first save's icon is shown automatically when a card is loaded.
+
+### Memory map & read tracing
+
+Below the file list, a **memory map** draws all 8192 clusters of the card
+(one square = 1 KB cluster = 2 pages, one row = 16 erase blocks), coloured by
+what each holds: superblock, IFC, FAT, directories, each file's data, free
+space, reserved areas and backup blocks. Hover a cluster for its pages, image
+byte offsets (incl. spare areas), owner and FAT entry. Click it to highlight
+the owner's whole cluster chain and open an inspector that shows how the reader
+resolves it (`alloc + alloc_offset`, page × 528, and the
+`ifc_list → IFC → FAT` double indirection) next to the raw page bytes with
+the skipped 16-byte spare/ECC area.
+
+Every read is recorded in WASM (`ps2mc.Tracer`: each page read plus each FAT
+lookup) and can be replayed step by step: opening the card (superblock → IFC
+→ FAT → directories), or any file or save via its **Trace** button. A
+timeline coloured by phase sits under the scrubber; ← / → step (Shift = 100).
+
+Layout:
+- `wasm/main.go` – JS bindings (`ps2mc.open`, `ps2mc.readFile`, `ps2mc.extractZip`, `ps2mc.readIcon`, `ps2mc.close`)
+- `wasm/visual.go` – `ps2mc.layout`, `ps2mc.traceFile`, `ps2mc.rawPage` for the memory map
+- `ps2mc/trace.go`, `ps2mc/layout.go` – read tracer and per-cluster classification
+- `web/memmap.js` – memory map, trace playback and inspector
+- `web/` – static front-end (`index.html`, `app.js`, `style.css`) plus build outputs `ps2mc.wasm` and `wasm_exec.js`
+- `ps2mc.OpenBytes` / `ps2mc.OpenReader` – open an in-memory image (the CLI still uses `ps2mc.Open(path)`)
+
 ## How It Works
 
 ### File Format Overview

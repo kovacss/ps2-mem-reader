@@ -74,9 +74,10 @@ func cmdInfo() *cobra.Command {
 			fmt.Printf("Total clusters     : %d\n", sb.ClustersPerCard)
 			fmt.Printf("Alloc offset       : %d\n", sb.AllocOffset)
 			fmt.Printf("Alloc end          : %d\n", sb.AllocEnd)
-			fmt.Printf("Allocatable        : %d clusters  (%.1f KB)\n",
-				sb.AllocEnd-sb.AllocOffset,
-				float64((sb.AllocEnd-sb.AllocOffset)*sb.ClusterSize())/1024)
+			fmt.Printf("Allocatable        : %d clusters  (%.1f KB, absolute %d..%d)\n",
+				sb.AllocEnd,
+				float64(sb.AllocEnd*sb.ClusterSize())/1024,
+				sb.AllocOffset, sb.AllocOffset+sb.AllocEnd-1)
 			fmt.Printf("Root dir cluster   : %d\n", sb.RootDirCluster)
 			fmt.Printf("Backup block 1     : %d\n", sb.BackupBlock1)
 			fmt.Printf("Backup block 2     : %d\n", sb.BackupBlock2)

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PS2 Memory Card Reader</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>PS2 Memory Card Reader</h1>
+  <p class="sub">Runs entirely in your browser via WebAssembly — your card image never leaves this device.</p>
+</header>
+
+<main>
+  <label id="drop" class="drop">
+    <input type="file" id="file" accept=".ps2,.bin,.mc2,*/*" hidden>
+    <span id="dropText">Loading WASM…</span>
+  </label>
+
+  <div id="error" class="error" hidden></div>
+
+  <section id="card" hidden>
+    <div class="toolbar">
+      <strong id="cardName"></strong>
+      <label><input type="checkbox" id="showHidden"> show hidden</label>
+      <button id="zipAll">Download all as ZIP</button>
+      <button id="toggleInfo">Card info</button>
+    </div>
+    <pre id="info" hidden></pre>
+    <table>
+      <thead><tr><th></th><th>Mode</th><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+      <tbody id="tree"></tbody>
+    </table>
+  </section>
+
+  <section id="viewer" hidden>
+    <div class="toolbar">
+      <strong id="viewerTitle"></strong>
+      <label><input type="checkbox" id="spin" checked> rotate</label>
+      <button id="closeViewer">Close</button>
+    </div>
+    <div class="viewer-body">
+      <canvas id="iconCanvas" width="320" height="320" title="Drag to rotate"></canvas>
+      <div class="viewer-side">
+        <div id="saveTitle" class="save-title"></div>
+        <div class="muted">Texture (128&times;128)</div>
+        <canvas id="texCanvas" width="128" height="128"></canvas>
+        <pre id="iconMeta"></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="memmap" hidden>
+    <div class="toolbar">
+      <strong>Memory map <span class="muted">— each square is one 1 KB cluster (2 pages); rows are 16 erase blocks</span></strong>
+    </div>
+    <div id="mapLegend" class="legend"></div>
+    <div class="trace-bar">
+      <select id="traceSel" title="Which recorded read to replay"></select>
+      <button id="stepBack" title="Previous step (←, Shift+← = 100)">◀</button>
+      <button id="playBtn">▶ Play</button>
+      <button id="stepFwd" title="Next step (→, Shift+→ = 100)">▶</button>
+      <label>speed
+        <select id="speed">
+          <option value="auto">auto (~10 s)</option>
+          <option value="2">2 steps/s</option>
+          <option value="10">10 steps/s</option>
+          <option value="50">50 steps/s</option>
+          <option value="250">250 steps/s</option>
+          <option value="2000">2000 steps/s</option>
+        </select>
+      </label>
+      <span id="stepLabel" class="muted"></span>
+    </div>
+    <input type="range" id="scrub" min="0" value="0" step="1">
+    <canvas id="timeline" title="Timeline coloured by what is being read — click to jump"></canvas>
+    <div id="stepText" class="step-text"></div>
+    <div id="mapWrap" class="map-wrap">
+      <canvas id="mapCanvas"></canvas>
+      <div id="mapTip" class="map-tip" hidden></div>
+    </div>
+    <div id="traceSummary" class="legend"></div>
+
+    <div id="inspector" class="inspector" hidden>
+      <pre id="inspText"></pre>
+      <pre id="inspHex" class="insp-hex"></pre>
+    </div>
+
+    <details open>
+      <summary>Cluster chains <span class="muted">(click a row to highlight it on the map)</span></summary>
+      <table class="owners">
+        <thead><tr><th>Path</th><th>Size</th><th>Clusters</th><th>Fragments</th><th>Alloc range</th></tr></thead>
+        <tbody id="ownerRows"></tbody>
+      </table>
+    </details>
+  </section>
+
+  <section id="dump" hidden>
+    <div class="toolbar">
+      <strong id="dumpTitle"></strong>
+      <button id="closeDump">Close</button>
+    </div>
+    <pre id="dumpBody"></pre>
+  </section>
+</main>
+
+<script src="wasm_exec.js"></script>
+<script src="icon-renderer.js"></script>
+<script src="memmap.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

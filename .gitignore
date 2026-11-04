@@ -1,0 +1,5 @@
+web/ps2mc.wasm
+web/wasm_exec.js
+
+# build outputs
+*.exe
